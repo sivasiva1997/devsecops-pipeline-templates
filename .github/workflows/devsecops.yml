@@ -1,0 +1,247 @@
+# DevSecOps pipeline template — GitHub Actions
+# Author: J Siva Jegathesan — Senior AWS DevOps / Cloud Security Engineer
+# Portfolio: https://sivasiva1997.github.io | GitHub: https://github.com/sivasiva1997
+#
+# Gates: unit tests -> SAST (SonarQube) -> SCA (Snyk, fail on high+) ->
+# image scan (Trivy) -> ECR push (OIDC, no long-lived AWS keys) ->
+# DAST (OWASP ZAP baseline) -> ECS Fargate deploy -> smoke test.
+# A rollback job redeploys the previous task definition revision on failure.
+#
+# Replace every TODO / placeholder. No secrets are committed; see README
+# for the required repository secrets and variables.
+
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy to ECS Fargate after gates pass"
+        type: boolean
+        default: true
+
+# Least privilege by default; jobs that need OIDC opt in explicitly.
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1 # TODO: your region (or use vars.AWS_REGION)
+  ECR_REPOSITORY: my-app # TODO: ECR repository name
+  ECS_CLUSTER: my-app-cluster # TODO
+  ECS_SERVICE: my-app-service # TODO
+  TASK_FAMILY: my-app # TODO: task definition family
+  CONTAINER_NAME: my-app # TODO: must match ecs/task-definition.json
+  STAGING_URL: https://staging.example.com # TODO: staging URL for DAST/smoke test
+  IMAGE_TAG: ${{ github.run_number }}-${{ github.sha }}
+
+jobs:
+  test:
+    name: Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # TODO: set up your stack, e.g. actions/setup-node@v4 / setup-java@v4 / setup-python@v5
+      - name: Build
+        run: 'echo "TODO: replace with your build command"'
+      - name: Unit tests
+        run: 'echo "TODO: replace with your test command"'
+
+  sast-sca:
+    name: SAST (SonarQube) + SCA (Snyk)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # SonarQube needs full history for blame/new-code
+
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=my-app
+            -Dsonar.sources=.
+
+      - name: SonarQube quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        timeout-minutes: 10
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Snyk dependency scan (fail on high)
+        uses: snyk/actions/node@master # TODO: node / maven / gradle / python variant for your stack
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --severity-threshold=high --all-projects
+
+  build-scan-push:
+    name: Docker Build, Image Scan & Push to ECR
+    runs-on: ubuntu-latest
+    needs: sast-sca
+    # Only push images from main / manual runs, not pull requests.
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      id-token: write # required for AWS OIDC
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # TODO: IAM role ARN trusted by GitHub OIDC for this repo.
+          # Example account 111122223333 — replace with yours.
+          role-to-assume: arn:aws:iam::111122223333:role/github-actions-ecs-deployer
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        id: build
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker build -t "$IMAGE" .
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Scan image with Trivy (fail on high/critical fixable)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.build.outputs.image }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+        # Alternative: Snyk container scan
+        # - uses: snyk/actions/docker@master
+        #   env: { SNYK_TOKEN: "${{ secrets.SNYK_TOKEN }}" }
+        #   with:
+        #     image: ${{ steps.build.outputs.image }}
+        #     args: --severity-threshold=high
+
+      - name: Push image to ECR
+        run: docker push "${{ steps.build.outputs.image }}"
+
+  dast:
+    name: DAST — OWASP ZAP Baseline
+    runs-on: ubuntu-latest
+    needs: build-scan-push
+    steps:
+      - uses: actions/checkout@v4
+      - name: ZAP baseline scan against staging
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: ${{ env.STAGING_URL }} # TODO: real staging URL
+          # fail_action: true   # uncomment to fail the build on alerts
+          allow_issue_writing: false
+          artifact_name: zap-report
+
+  deploy:
+    name: Deploy to ECS Fargate
+    runs-on: ubuntu-latest
+    needs: [build-scan-push, dast]
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy)
+    permissions:
+      contents: read
+      id-token: write # required for AWS OIDC
+    outputs:
+      previous-task-definition: ${{ steps.capture.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/github-actions-ecs-deployer # TODO
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Capture current task definition (for rollback)
+        id: capture
+        run: |
+          PREVIOUS=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          echo "Previous: $PREVIOUS"
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+
+      - name: Render task definition with new image
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ecs/task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ needs.build-scan-push.outputs.image }}
+
+      - name: Deploy to ECS service (wait for stability)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Smoke test
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl -fsS --max-time 10 "$STAGING_URL/health"; then
+              echo "Smoke test passed"
+              exit 0
+            fi
+            echo "Attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          echo "Smoke test FAILED"
+          exit 1
+
+  rollback:
+    name: Rollback ECS Service
+    runs-on: ubuntu-latest
+    needs: deploy
+    # Run only when the deploy job failed (e.g. smoke test / stability).
+    if: failure() && needs.deploy.result == 'failure'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/github-actions-ecs-deployer # TODO
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Roll back to previous task definition revision
+        env:
+          PREVIOUS_TASK_DEF: ${{ needs.deploy.outputs.previous-task-definition }}
+        run: |
+          chmod +x scripts/rollback.sh
+          if [ -n "$PREVIOUS_TASK_DEF" ]; then
+            ./scripts/rollback.sh \
+              --region "$AWS_REGION" \
+              --cluster "$ECS_CLUSTER" \
+              --service "$ECS_SERVICE" \
+              --task-definition "$PREVIOUS_TASK_DEF"
+          else
+            # Fallback: script finds the previous revision itself.
+            ./scripts/rollback.sh \
+              --region "$AWS_REGION" \
+              --cluster "$ECS_CLUSTER" \
+              --service "$ECS_SERVICE"
+          fi
