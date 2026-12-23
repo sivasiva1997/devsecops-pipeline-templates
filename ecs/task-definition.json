@@ -1,0 +1,74 @@
+{
+  "containerDefinitions": [
+    {
+      "environment": [
+        {
+          "name": "APP_ENV",
+          "value": "staging"
+        },
+        {
+          "name": "PORT",
+          "value": "8080"
+        }
+      ],
+      "essential": true,
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "curl -f http://localhost:8080/health || exit 1"
+        ],
+        "interval": 30,
+        "retries": 3,
+        "startPeriod": 60,
+        "timeout": 5
+      },
+      "image": "111122223333.dkr.ecr.ap-south-1.amazonaws.com/my-app:latest",
+      "linuxParameters": {
+        "initProcessEnabled": true
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-create-group": "true",
+          "awslogs-group": "/ecs/my-app",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "name": "my-app",
+      "portMappings": [
+        {
+          "containerPort": 8080,
+          "hostPort": 8080,
+          "protocol": "tcp"
+        }
+      ],
+      "readonlyRootFilesystem": false,
+      "secrets": [
+        {
+          "name": "EXAMPLE_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:my-app/example-AbCdEf"
+        }
+      ]
+    }
+  ],
+  "cpu": "512",
+  "executionRoleArn": "arn:aws:iam::111122223333:role/ecsTaskExecutionRole",
+  "family": "my-app",
+  "memory": "1024",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "tags": [
+    {
+      "key": "Project",
+      "value": "my-app"
+    },
+    {
+      "key": "ManagedBy",
+      "value": "devsecops-pipeline-templates"
+    }
+  ],
+  "taskRoleArn": "arn:aws:iam::111122223333:role/my-app-task-role"
+}
